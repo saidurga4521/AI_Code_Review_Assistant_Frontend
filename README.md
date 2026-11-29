@@ -127,3 +127,5 @@ Base URL: `http://localhost:8000/api/v1`
 2. View all staged actions with status `PENDING_APPROVAL`.
 3. Inspect the proposed diff payload.
 4. Click **"Approve & Apply Patch"** or **"Reject Patch"**, enter your resolution note, and confirm. The patch is resolved with an audit trail!
+
+
