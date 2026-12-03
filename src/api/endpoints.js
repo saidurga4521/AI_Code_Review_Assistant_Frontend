@@ -11,6 +11,7 @@ export const ENDPOINTS = {
     LIST: '/repositories/',
     CREATE: '/repositories/',
     DETAIL: (repoId) => `/repositories/${repoId}`,
+    DELETE: (repoId) => `/repositories/${repoId}`,
     INDEX: (repoId) => `/repositories/${repoId}/index`,
     CHUNKS: (repoId) => `/repositories/${repoId}/chunks`,
     ASK: (repoId) => `/repositories/${repoId}/ask`,
@@ -34,5 +35,13 @@ export const ENDPOINTS = {
   // 5. Developer Feedback
   FEEDBACK: {
     SUBMIT: (findingId) => `/findings/${findingId}/feedback`,
+  },
+
+  // 6. GitHub App Integration
+  GITHUB: {
+    CONNECT_URL: '/github/connect-url',
+    CALLBACK: '/github/callback',
+    STATUS: '/github/status',
+    SYNC: '/github/sync',
   },
 };

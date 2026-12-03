@@ -20,12 +20,19 @@ export const repoService = {
     return response.data;
   },
 
-  // POST /repositories/{repo_id}/index?repo_path=/path/to/folder
+  // DELETE /repositories/{repo_id}
+  deleteRepository: async (repoId) => {
+    const response = await api.delete(ENDPOINTS.REPOSITORIES.DELETE(repoId));
+    return response.data;
+  },
+
+  // POST /repositories/{repo_id}/index (optional ?repo_path=/path/to/folder)
   indexRepository: async (repoId, repoPath) => {
+    const params = repoPath?.trim() ? { repo_path: repoPath.trim() } : {};
     const response = await api.post(
       ENDPOINTS.REPOSITORIES.INDEX(repoId),
       null,
-      { params: { repo_path: repoPath } }
+      { params }
     );
     return response.data;
   },

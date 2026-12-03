@@ -46,11 +46,29 @@ export default function ActionsInbox() {
   };
 
   useEffect(() => {
-    loadPendingActions();
-    if (user?.email) {
-      setResolvedBy(user.email);
+    let cancelled = false;
+    async function initActions() {
+      try {
+        const data = await actionService.getPendingActions();
+        if (!cancelled) {
+          setActions(data || []);
+          setError('');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err.response?.data?.detail || 'Failed to fetch pending actions.');
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
     }
-  }, [user]);
+    initActions();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleOpenModal = (action, mode) => {
     setSelectedAction(action);

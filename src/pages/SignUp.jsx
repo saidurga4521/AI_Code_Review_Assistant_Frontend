@@ -74,7 +74,7 @@ export default function SignUp() {
       setTimeout(() => {
         navigate('/login');
       }, 1500);
-    } catch (err) {
+    } catch {
       // Backend error is automatically populated into Redux `error`
     }
   };

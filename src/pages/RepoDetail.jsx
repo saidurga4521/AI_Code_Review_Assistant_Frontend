@@ -1,62 +1,78 @@
-import { useState, useEffect } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useState, useEffect, useRef } from 'react';
+import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
+import { toast } from 'react-toastify';
+import { extractErrorDetail, isRateLimitError } from '../api/client';
 import { repoService } from '../api/repoService';
 import { reviewService } from '../api/reviewService';
 import { feedbackService } from '../api/feedbackService';
-import { setActiveRepo, triggerIndexRepository } from '../store/repoSlice';
-import { SeverityBadge, StatusBadge } from '../components/common/Badge';
+import { setActiveRepo, triggerIndexRepository, deleteRepository, syncRepoItem } from '../store/repoSlice';
+import {
+  SeverityBadge,
+  StatusBadge,
+  ConnectionBadge,
+  VisibilityBadge,
+} from '../components/common/Badge';
 import DiffViewer from '../components/code/DiffViewer';
 import FeedbackWidget from '../components/common/FeedbackWidget';
 import Modal from '../components/common/Modal';
-import { 
-  ArrowLeft, 
-  GitBranch, 
-  ExternalLink, 
-  Cpu, 
-  MessageSquare, 
-  ShieldAlert, 
-  Layers, 
-  BarChart3, 
-  Send, 
-  Sparkles, 
-  AlertCircle, 
-  CheckCircle2, 
-  GitPullRequest, 
-  Loader2, 
-  FileCode2, 
-  FileText,
+import MarkdownMessage from '../components/common/MarkdownMessage';
+import {
+  ArrowLeft,
+  GitBranch,
+  ExternalLink,
+  Cpu,
+  MessageSquare,
+  ShieldAlert,
+  Layers,
+  BarChart3,
+  Send,
+  Sparkles,
+  CheckCircle2,
+  Loader2,
+  FileCode2,
   Clock,
-  ThumbsUp
+  RefreshCw,
+  Copy,
+  Check,
+  Trash2,
 } from 'lucide-react';
+import GitHubIcon from '../components/common/GitHubIcon';
+
+const INITIAL_WELCOME_MESSAGE = {
+  role: 'assistant',
+  text: 'Hello! I have indexed your repository AST. Ask me anything about your architecture, authentication, API routes, or database models.',
+  evidence: [],
+};
 
 export default function RepoDetail() {
   const { repoId } = useParams();
   const dispatch = useDispatch();
+  const navigate = useNavigate();
 
-  const { activeRepo, repositories } = useSelector((state) => state.repos);
+  const { repositories } = useSelector((state) => state.repos);
 
   // Current repo state
   const [repo, setRepo] = useState(null);
   const [loadingRepo, setLoadingRepo] = useState(true);
   const [activeTab, setActiveTab] = useState('qa'); // 'qa' | 'review' | 'chunks' | 'stats'
+  const [isDeleting, setIsDeleting] = useState(false);
 
   // Index Modal
   const [isIndexOpen, setIsIndexOpen] = useState(false);
   const [repoPathInput, setRepoPathInput] = useState('');
+  const [showLocalPathOverride, setShowLocalPathOverride] = useState(false);
   const [isIndexing, setIsIndexing] = useState(false);
+  const [pollingTimedOut, setPollingTimedOut] = useState(false);
 
   // --- TAB 1: CODEBASE Q&A STATE ---
   const [qaQuery, setQaQuery] = useState('');
   const [qaLoading, setQaLoading] = useState(false);
-  const [qaMessages, setQaMessages] = useState([
-    {
-      role: 'assistant',
-      text: 'Hello! I have indexed your repository AST. Ask me anything about your architecture, authentication, API routes, or database models.',
-      evidence: [],
-    },
-  ]);
+  const [qaMessages, setQaMessages] = useState([INITIAL_WELCOME_MESSAGE]);
   const [activeEvidenceModal, setActiveEvidenceModal] = useState(null);
+  const [copiedMsgIdx, setCopiedMsgIdx] = useState(null);
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const messagesEndRef = useRef(null);
 
   // --- TAB 2: PR REVIEW STATE ---
   const [reviewForm, setReviewForm] = useState({
@@ -75,30 +91,93 @@ export default function RepoDetail() {
 
   // --- TAB 4: FEEDBACK STATS ---
   const [stats, setStats] = useState(null);
-  const [loadingStats, setLoadingStats] = useState(false);
 
   // 1. Fetch Repository Details
   useEffect(() => {
+    let cancelled = false;
     async function loadData() {
       setLoadingRepo(true);
+      setPollingTimedOut(false);
+      setCurrentReview(null);
+      setReviewHistory([]);
+      setChunks([]);
       try {
         const repoData = await repoService.getRepositoryById(repoId);
-        setRepo(repoData);
-        dispatch(setActiveRepo(repoData));
-      } catch (err) {
-        // Fallback to redux list if available
+        if (!cancelled) {
+          setRepo(repoData);
+          dispatch(setActiveRepo(repoData));
+        }
+      } catch {
         const matched = repositories.find((r) => String(r.id) === String(repoId));
-        if (matched) {
+        if (matched && !cancelled) {
           setRepo(matched);
           dispatch(setActiveRepo(matched));
         }
       } finally {
-        setLoadingRepo(false);
+        if (!cancelled) setLoadingRepo(false);
+      }
+
+      try {
+        const statsData = await feedbackService.getFeedbackStats(repoId);
+        if (!cancelled) setStats(statsData);
+      } catch {
+        // stats might not exist yet
       }
     }
     loadData();
-    loadStats();
-  }, [repoId, dispatch, repositories]);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId, dispatch]);
+
+  // 2. Poll live indexing status every 5 seconds while INDEXING (max 12 attempts = 60s)
+  useEffect(() => {
+    if (repo?.status !== 'INDEXING') return;
+
+    let attempts = 0;
+    const maxAttempts = 12;
+
+    const intervalId = setInterval(async () => {
+      attempts += 1;
+      try {
+        const freshRepo = await repoService.getRepositoryById(repoId);
+        setRepo(freshRepo);
+        dispatch(syncRepoItem(freshRepo));
+        if (freshRepo.status !== 'INDEXING') {
+          setPollingTimedOut(false);
+          clearInterval(intervalId);
+          return;
+        }
+      } catch (err) {
+        console.warn('Failed to poll indexing status:', err);
+      }
+
+      if (attempts >= maxAttempts) {
+        clearInterval(intervalId);
+        setPollingTimedOut(true);
+      }
+    }, 5000);
+
+    return () => clearInterval(intervalId);
+  }, [repo?.status, repoId, dispatch]);
+
+  // 3. Auto-scroll chat thread when new messages arrive
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [qaMessages, qaLoading]);
+
+  const handleSelectReview = async (rev) => {
+    setCurrentReview(rev);
+    if (!Array.isArray(rev?.findings) && rev?.id) {
+      try {
+        const fullReview = await reviewService.getReviewById(rev.id);
+        setCurrentReview(fullReview);
+      } catch (err) {
+        console.warn('Failed to load full review details:', err);
+      }
+    }
+  };
 
   // Load Review History
   const loadReviewHistory = async () => {
@@ -106,8 +185,8 @@ export default function RepoDetail() {
     try {
       const data = await reviewService.getReviewsByRepo(repoId);
       setReviewHistory(data || []);
-      if (data && data.length > 0 && !currentReview) {
-        setCurrentReview(data[0]);
+      if (data && data.length > 0) {
+        await handleSelectReview(data[0]);
       }
     } catch (err) {
       console.warn('Failed to fetch review history:', err);
@@ -131,14 +210,11 @@ export default function RepoDetail() {
 
   // Load Stats
   const loadStats = async () => {
-    setLoadingStats(true);
     try {
       const data = await feedbackService.getFeedbackStats(repoId);
       setStats(data);
-    } catch (err) {
+    } catch {
       // stats might not exist yet
-    } finally {
-      setLoadingStats(false);
     }
   };
 
@@ -154,39 +230,80 @@ export default function RepoDetail() {
     }
   };
 
+  const handleOpenIndexModal = () => {
+    setRepoPathInput('');
+    setShowLocalPathOverride(!(repo?.connection_status === 'CONNECTED' || repo?.clone_url));
+    setIsIndexOpen(true);
+  };
+
   // Trigger Index
   const handleTriggerIndex = async (e) => {
     e.preventDefault();
-    if (!repoPathInput.trim()) return;
+    if (!repo) return;
 
     setIsIndexing(true);
+    setPollingTimedOut(false);
     try {
-      await dispatch(triggerIndexRepository({
+      const result = await dispatch(triggerIndexRepository({
         repoId: repo.id,
         repoPath: repoPathInput.trim(),
       })).unwrap();
+      const nextStatus = result?.data?.status || 'INDEXING';
       setIsIndexOpen(false);
-      setRepo({ ...repo, status: 'READY' });
+      setRepo((prev) => (prev ? { ...prev, status: nextStatus } : prev));
     } catch (err) {
-      alert(`Indexing failed: ${err}`);
+      if (!isRateLimitError(err)) {
+        toast.error(typeof err === 'string' ? err : 'Indexing failed. Please try again.');
+      }
     } finally {
       setIsIndexing(false);
     }
   };
 
-  // Handle Q&A Ask
-  const handleSendQuery = async (e) => {
-    e.preventDefault();
-    if (!qaQuery.trim() || qaLoading) return;
+  const handleCheckStatus = async () => {
+    try {
+      const freshRepo = await repoService.getRepositoryById(repoId);
+      setRepo(freshRepo);
+      dispatch(syncRepoItem(freshRepo));
+      if (freshRepo.status !== 'INDEXING') {
+        setPollingTimedOut(false);
+      }
+    } catch (err) {
+      console.warn('Failed to check repository status:', err);
+    }
+  };
 
-    const userMessage = { role: 'user', text: qaQuery.trim() };
+  const handleDeleteRepo = async () => {
+    if (!repo) return;
+    if (!window.confirm(`Delete repository "${repo.name}"? This cannot be undone.`)) {
+      return;
+    }
+
+    setIsDeleting(true);
+    try {
+      await dispatch(deleteRepository(repo.id)).unwrap();
+      toast.success(`Deleted "${repo.name}".`);
+      navigate('/');
+    } catch (err) {
+      if (!isRateLimitError(err)) {
+        toast.error(typeof err === 'string' ? err : 'Failed to delete repository.');
+      }
+      setIsDeleting(false);
+    }
+  };
+
+  // Shared Q&A submit helper (used by both form and Suggested Inquiries)
+  const submitQuery = async (queryText) => {
+    const trimmed = queryText?.trim();
+    if (!trimmed || qaLoading) return;
+
+    const userMessage = { role: 'user', text: trimmed };
     setQaMessages((prev) => [...prev, userMessage]);
     setQaQuery('');
     setQaLoading(true);
 
     try {
-      const res = await repoService.askRepository(repoId, userMessage.text);
-      // res: { answer: "...", evidence: [...] }
+      const res = await repoService.askRepository(repoId, trimmed);
       setQaMessages((prev) => [
         ...prev,
         {
@@ -196,17 +313,47 @@ export default function RepoDetail() {
         },
       ]);
     } catch (err) {
+      const detailText = extractErrorDetail(err);
+      const friendlyMessage = isRateLimitError(err)
+        ? 'API rate limit reached (429). Please wait a moment before asking another question.'
+        : detailText && !detailText.trim().startsWith('{')
+        ? `Error processing query: ${detailText}`
+        : `Error processing query: ${err.message || 'Request failed.'}`;
+
       setQaMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
-          text: `Error processing query: ${err.response?.data?.detail || err.message}`,
+          text: friendlyMessage,
           isError: true,
         },
       ]);
     } finally {
       setQaLoading(false);
     }
+  };
+
+  // Handle Q&A Form Submit
+  const handleSendQuery = async (e) => {
+    e.preventDefault();
+    await submitQuery(qaQuery);
+  };
+
+  const handleClearChat = () => {
+    setQaMessages([INITIAL_WELCOME_MESSAGE]);
+    setCopiedMsgIdx(null);
+  };
+
+  const handleCopyAnswer = (text, idx) => {
+    navigator.clipboard.writeText(text || '');
+    setCopiedMsgIdx(idx);
+    setTimeout(() => setCopiedMsgIdx(null), 2000);
+  };
+
+  const handleCopySnippet = (text) => {
+    navigator.clipboard.writeText(text || '');
+    setCopiedSnippet(true);
+    setTimeout(() => setCopiedSnippet(false), 2000);
   };
 
   // Handle PR Review Submission
@@ -224,7 +371,14 @@ export default function RepoDetail() {
       setCurrentReview(res);
       setReviewHistory((prev) => [res, ...prev]);
     } catch (err) {
-      alert(`Review submission failed: ${err.response?.data?.detail || err.message}`);
+      if (!isRateLimitError(err)) {
+        const detailText = extractErrorDetail(err);
+        const msg =
+          detailText && !detailText.trim().startsWith('{')
+            ? detailText
+            : err.message || 'Review submission failed.';
+        toast.error(`Review submission failed: ${msg}`);
+      }
     } finally {
       setSubmittingReview(false);
     }
@@ -270,16 +424,30 @@ index 4a12b3..9f88e2 100644
             <span>Back to Dashboard</span>
           </Link>
 
-          <div className="flex items-center gap-3">
-            <h1 className="text-xl font-bold text-white tracking-tight">{repo?.name || `Repository #${repoId}`}</h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-xl font-bold text-white tracking-tight">
+              {repo?.name || `Repository #${repoId}`}
+            </h1>
             <StatusBadge status={currentStatus} />
+            {repo?.connection_status && (
+              <ConnectionBadge status={repo.connection_status} />
+            )}
+            {(repo?.github_repo_id || typeof repo?.is_private === 'boolean') && (
+              <VisibilityBadge isPrivate={Boolean(repo?.is_private)} />
+            )}
           </div>
 
-          <div className="flex items-center gap-4 text-xs text-slate-400 font-mono pt-1">
+          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400 font-mono pt-1">
             <span className="flex items-center gap-1">
               <GitBranch className="h-3.5 w-3.5 text-slate-500" />
               {repo?.default_branch || 'main'}
             </span>
+            {repo?.connection_status === 'CONNECTED' && (
+              <span className="inline-flex items-center gap-1 text-emerald-400">
+                <GitHubIcon className="h-3.5 w-3.5" />
+                Auto-Review Enabled (PR &amp; Push)
+              </span>
+            )}
             {repo?.clone_url && (
               <a
                 href={repo.clone_url}
@@ -304,14 +472,71 @@ index 4a12b3..9f88e2 100644
           )}
 
           <button
-            onClick={() => setIsIndexOpen(true)}
+            onClick={handleOpenIndexModal}
             className="flex items-center gap-1.5 rounded-xl bg-slate-900 border border-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-indigo-500/50 hover:text-white transition-colors"
           >
-            <Cpu className="h-3.5 w-3.5 text-indigo-400" />
-            <span>{currentStatus === 'READY' ? 'Re-index AST' : 'Trigger Indexing'}</span>
+            {currentStatus === 'INDEXING' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+            ) : (
+              <Cpu className="h-3.5 w-3.5 text-indigo-400" />
+            )}
+            <span>
+              {currentStatus === 'INDEXING'
+                ? 'Retry Indexing'
+                : currentStatus === 'READY'
+                ? 'Re-index AST'
+                : 'Trigger Indexing'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDeleteRepo}
+            disabled={isDeleting}
+            title="Delete repository"
+            className="flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 transition-colors"
+          >
+            {isDeleting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Trash2 className="h-3.5 w-3.5" />
+            )}
+            <span>Delete</span>
           </button>
         </div>
       </div>
+
+      {/* Live Indexing Progress Banner */}
+      {currentStatus === 'INDEXING' && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <div className="flex items-center gap-2.5">
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400 shrink-0" />
+            {pollingTimedOut ? (
+              <span>
+                <strong className="text-white">Indexing check paused after 60s.</strong>{' '}
+                If background indexing is still stalled, click <strong>Retry Indexing</strong> or refresh status manually.
+              </span>
+            ) : (
+              <span>
+                <strong className="text-white">Indexing &amp; generating embeddings...</strong>{' '}
+                Auto-checking status every 5 seconds (up to 60s).
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleCheckStatus}
+              className="rounded-lg border border-amber-500/30 bg-slate-900/70 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:text-white transition-colors"
+            >
+              Check Status
+            </button>
+            <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 font-mono text-[10px] text-amber-300 animate-pulse">
+              INDEXING
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Tab Navigation */}
       <div className="flex items-center gap-1 border-b border-surface-border overflow-x-auto pb-px">
@@ -369,8 +594,29 @@ index 4a12b3..9f88e2 100644
         <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
           
           {/* Main Chat Thread */}
-          <div className="lg:col-span-3 flex flex-col h-[600px] rounded-2xl border border-surface-border bg-surface-card/60 backdrop-blur-md overflow-hidden">
-            
+          <div className="lg:col-span-3 flex flex-col h-[620px] rounded-2xl border border-surface-border bg-surface-card/60 backdrop-blur-md overflow-hidden">
+
+            {/* Chat Header */}
+            <div className="flex items-center justify-between border-b border-surface-border bg-slate-900/60 px-4 py-2.5">
+              <div className="flex items-center gap-2 text-xs">
+                <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                <span className="font-semibold text-white">Codebase RAG Assistant</span>
+                <span className="hidden sm:inline text-[11px] font-mono text-slate-500">
+                  • {currentStatus === 'READY' ? 'AST Grounded' : currentStatus}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleClearChat}
+                disabled={qaMessages.length <= 1 && !qaLoading}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1 text-[11px] text-slate-400 hover:text-rose-300 hover:border-rose-500/30 disabled:opacity-40 transition-colors"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>Clear Chat</span>
+              </button>
+            </div>
+
             {/* Messages Area */}
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
               {qaMessages.map((msg, idx) => (
@@ -381,7 +627,7 @@ index 4a12b3..9f88e2 100644
                   }`}
                 >
                   <div
-                    className={`max-w-[85%] rounded-2xl p-4 text-xs leading-relaxed ${
+                    className={`max-w-[90%] rounded-2xl p-4 text-xs leading-relaxed ${
                       msg.role === 'user'
                         ? 'bg-indigo-600 text-white shadow-md'
                         : msg.isError
@@ -389,15 +635,38 @@ index 4a12b3..9f88e2 100644
                         : 'bg-slate-900/80 border border-slate-800 text-slate-200 shadow-md'
                     }`}
                   >
-                    {/* Assistant Header */}
+                    {/* Assistant Header + Copy Answer */}
                     {msg.role === 'assistant' && (
-                      <div className="flex items-center gap-1.5 text-indigo-400 font-semibold text-[11px] mb-2 font-mono">
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>Codebase Intelligence</span>
+                      <div className="flex items-center justify-between gap-4 mb-2.5 pb-2 border-b border-slate-800/80">
+                        <div className="flex items-center gap-1.5 text-indigo-400 font-semibold text-[11px] font-mono">
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Codebase Intelligence</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAnswer(msg.text, idx)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-0.5 text-[10px] font-mono text-slate-400 hover:text-white hover:border-slate-700 transition-colors"
+                        >
+                          {copiedMsgIdx === idx ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" />
+                              <span className="text-emerald-400">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              <span>Copy Answer</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                     )}
 
-                    <p className="whitespace-pre-wrap">{msg.text}</p>
+                    {msg.role === 'assistant' && !msg.isError ? (
+                      <MarkdownMessage content={msg.text} />
+                    ) : (
+                      <p className="whitespace-pre-wrap">{msg.text}</p>
+                    )}
 
                     {/* Citations / Evidence Badges */}
                     {msg.evidence && msg.evidence.length > 0 && (
@@ -409,7 +678,10 @@ index 4a12b3..9f88e2 100644
                           {msg.evidence.map((ev, evIdx) => (
                             <button
                               key={evIdx}
-                              onClick={() => setActiveEvidenceModal(ev)}
+                              onClick={() => {
+                                setCopiedSnippet(false);
+                                setActiveEvidenceModal(ev);
+                              }}
                               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[11px] font-mono text-indigo-300 hover:bg-indigo-500/20 transition-colors"
                             >
                               <FileCode2 className="h-3 w-3" />
@@ -437,6 +709,8 @@ index 4a12b3..9f88e2 100644
                   <span>Scanning AST semantic embeddings...</span>
                 </div>
               )}
+
+              <div ref={messagesEndRef} />
             </div>
 
             {/* Input Bar */}
@@ -446,6 +720,8 @@ index 4a12b3..9f88e2 100644
                 placeholder={
                   currentStatus === 'READY'
                     ? 'Ask questions about codebase architecture, auth, or functions...'
+                    : currentStatus === 'INDEXING'
+                    ? 'Indexing & generating embeddings... Q&A will be ready shortly.'
                     : 'Warning: Repo is not indexed yet. Index it first for grounded answers.'
                 }
                 value={qaQuery}
@@ -467,9 +743,12 @@ index 4a12b3..9f88e2 100644
           <div className="space-y-4">
             
             <div className="rounded-2xl border border-surface-border bg-surface-card/60 p-4">
-              <h3 className="text-xs font-semibold text-white uppercase tracking-wider mb-2">
-                Suggested Inquiries
-              </h3>
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="text-xs font-semibold text-white uppercase tracking-wider">
+                  Suggested Inquiries
+                </h3>
+                <span className="text-[10px] font-mono text-indigo-400">1-Click Ask</span>
+              </div>
               <div className="space-y-1.5">
                 {[
                   'How does authentication and token verification work?',
@@ -479,8 +758,10 @@ index 4a12b3..9f88e2 100644
                 ].map((promptText, i) => (
                   <button
                     key={i}
-                    onClick={() => setQaQuery(promptText)}
-                    className="w-full text-left rounded-xl border border-slate-800/80 bg-slate-900/40 p-2.5 text-xs text-slate-300 hover:border-indigo-500/40 hover:text-white transition-colors leading-relaxed"
+                    type="button"
+                    disabled={qaLoading}
+                    onClick={() => submitQuery(promptText)}
+                    className="w-full text-left rounded-xl border border-slate-800/80 bg-slate-900/40 p-2.5 text-xs text-slate-300 hover:border-indigo-500/40 hover:bg-slate-900 hover:text-white disabled:opacity-50 transition-colors leading-relaxed"
                   >
                     {promptText}
                   </button>
@@ -506,7 +787,35 @@ index 4a12b3..9f88e2 100644
       {/* ================= TAB 2: PR REVIEW & AUDIT ================= */}
       {activeTab === 'review' && (
         <div className="space-y-6">
-          
+
+          {/* Automatic GitHub Webhook Reviews Banner */}
+          {repo?.connection_status === 'CONNECTED' && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-4 text-xs">
+              <div className="flex items-start sm:items-center gap-3">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-400">
+                  <GitHubIcon className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="font-semibold text-emerald-300">
+                    Automatic Background PR &amp; Push Reviews Active
+                  </div>
+                  <p className="text-slate-300/90 mt-0.5">
+                    New pull requests and commits pushed to <span className="font-mono text-white">{repo.name}</span> are automatically audited and saved to Review History below.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={loadReviewHistory}
+                disabled={loadingHistory}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-slate-900 disabled:opacity-50 shrink-0 self-start sm:self-auto"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingHistory ? 'animate-spin' : ''}`} />
+                <span>{loadingHistory ? 'Refreshing...' : 'Refresh Reviews'}</span>
+              </button>
+            </div>
+          )}
+
           {/* Submission Box */}
           <div className="rounded-2xl border border-surface-border bg-surface-card/60 p-5 backdrop-blur-md space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -660,37 +969,65 @@ index 4a12b3..9f88e2 100644
             </div>
           )}
 
-          {/* History Accordion / List */}
-          {reviewHistory.length > 1 && (
-            <div className="space-y-2 pt-4">
+          {/* Review History List */}
+          <div className="space-y-3 pt-2">
+            <div className="flex items-center justify-between">
               <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                 Review History ({reviewHistory.length})
               </h4>
+              <button
+                type="button"
+                onClick={loadReviewHistory}
+                disabled={loadingHistory}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingHistory ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            {reviewHistory.length === 0 && !loadingHistory ? (
+              <div className="rounded-xl border border-slate-800 bg-slate-900/30 p-6 text-center text-xs text-slate-400">
+                No reviews recorded yet. {repo?.connection_status === 'CONNECTED'
+                  ? 'Open a PR or push a commit on GitHub, or run a manual diff audit above.'
+                  : 'Run a manual diff audit above to inspect AI findings.'}
+              </div>
+            ) : (
               <div className="space-y-2">
                 {reviewHistory.map((rev) => (
                   <button
                     key={rev.id}
-                    onClick={() => setCurrentReview(rev)}
-                    className={`w-full text-left rounded-xl border p-3 text-xs flex items-center justify-between transition-colors ${
+                    onClick={() => handleSelectReview(rev)}
+                    className={`w-full text-left rounded-xl border p-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 transition-colors ${
                       currentReview?.id === rev.id
                         ? 'border-indigo-500/50 bg-indigo-500/10'
                         : 'border-slate-800 bg-slate-900/40 hover:bg-slate-900/80 text-slate-300'
                     }`}
                   >
-                    <div className="flex items-center gap-3">
-                      <Clock className="h-4 w-4 text-slate-500" />
+                    <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                      <Clock className="h-4 w-4 text-slate-500 shrink-0" />
                       <span className="font-semibold text-white">Review #{rev.id}</span>
+                      {rev.pr_number && (
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                          PR #{rev.pr_number}
+                        </span>
+                      )}
+                      {rev.commit_sha && (
+                        <span className="rounded bg-slate-950 border border-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                          {rev.commit_sha.slice(0, 7)}
+                        </span>
+                      )}
                       <SeverityBadge level={rev.risk_level} />
                       <span className="text-slate-400 truncate max-w-xs">{rev.summary}</span>
                     </div>
-                    <span className="text-slate-500 font-mono text-[11px]">
+                    <span className="text-slate-500 font-mono text-[11px] shrink-0">
                       {rev.findings?.length || 0} findings
                     </span>
                   </button>
                 ))}
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
         </div>
       )}
@@ -805,17 +1142,53 @@ index 4a12b3..9f88e2 100644
         title={`Trigger AST Indexing: ${repo?.name}`}
       >
         <form onSubmit={handleTriggerIndex} className="space-y-4">
-          <p className="text-xs text-slate-400">
-            Enter the local filesystem path to the repository on your backend server:
-          </p>
-          <input
-            type="text"
-            required
-            placeholder="/path/to/repo or C:\projects\repo"
-            value={repoPathInput}
-            onChange={(e) => setRepoPathInput(e.target.value)}
-            className="w-full rounded-xl border border-surface-border bg-slate-950 px-3.5 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none font-mono"
-          />
+          <div className="rounded-xl border border-indigo-500/20 bg-indigo-500/10 p-3.5 text-xs text-indigo-200 leading-relaxed">
+            <span className="font-semibold text-white block mb-1">
+              1-Click GitHub Cloud Indexing Ready
+            </span>
+            Leave the local folder path blank to automatically download and index directly from GitHub, or provide a custom local path below.
+          </div>
+
+          {!showLocalPathOverride ? (
+            <button
+              type="button"
+              onClick={() => setShowLocalPathOverride(true)}
+              className="text-[11px] font-mono text-slate-400 hover:text-indigo-300 underline underline-offset-4 transition-colors"
+            >
+              + Specify a custom local folder path instead (optional)
+            </button>
+          ) : (
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-medium text-slate-300">
+                  Local Repository Path <span className="text-slate-500">(Optional)</span>
+                </label>
+                {(repo?.connection_status === 'CONNECTED' || repo?.clone_url) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRepoPathInput('');
+                      setShowLocalPathOverride(false);
+                    }}
+                    className="text-[11px] text-slate-400 hover:text-white"
+                  >
+                    Use GitHub Cloud
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                placeholder="Leave blank for GitHub cloud, or enter e.g. C:\projects\repo"
+                value={repoPathInput}
+                onChange={(e) => setRepoPathInput(e.target.value)}
+                className="w-full rounded-xl border border-surface-border bg-slate-950 px-3.5 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none font-mono"
+              />
+              <span className="text-[10px] text-slate-500 mt-1 block">
+                Only sent if provided; blank automatically pulls from GitHub.
+              </span>
+            </div>
+          )}
+
           <div className="pt-2 flex justify-end gap-2">
             <button
               type="button"
@@ -829,7 +1202,16 @@ index 4a12b3..9f88e2 100644
               disabled={isIndexing}
               className="flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
-              {isIndexing ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Run Indexing'}
+              {isIndexing ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Indexing AST...</span>
+                </>
+              ) : repoPathInput.trim() ? (
+                'Run Local Indexing'
+              ) : (
+                'Run Indexing'
+              )}
             </button>
           </div>
         </form>
@@ -843,17 +1225,41 @@ index 4a12b3..9f88e2 100644
         maxWidth="max-w-2xl"
       >
         <div className="space-y-3 font-mono text-xs">
-          <div className="flex items-center justify-between text-slate-400 text-[11px]">
-            <span>Line Range: L{activeEvidenceModal?.start_line} - L{activeEvidenceModal?.end_line}</span>
-            {activeEvidenceModal?.similarity_score && (
-              <span className="text-emerald-400">
-                Similarity Score: {Math.round(activeEvidenceModal.similarity_score * 100)}%
-              </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 text-[11px]">
+            <div className="flex items-center gap-3">
+              <span>Line Range: L{activeEvidenceModal?.start_line} - L{activeEvidenceModal?.end_line}</span>
+              {activeEvidenceModal?.similarity_score && (
+                <span className="text-emerald-400">
+                  Similarity Score: {Math.round(activeEvidenceModal.similarity_score * 100)}%
+                </span>
+              )}
+            </div>
+
+            {(activeEvidenceModal?.snippet || activeEvidenceModal?.content) && (
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopySnippet(activeEvidenceModal?.snippet || activeEvidenceModal?.content)
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white hover:border-slate-600 transition-colors"
+              >
+                {copiedSnippet ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    <span className="text-emerald-400">Copied Snippet</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Copy Snippet</span>
+                  </>
+                )}
+              </button>
             )}
           </div>
-          {activeEvidenceModal?.snippet ? (
-            <pre className="rounded-xl bg-slate-950 p-4 text-slate-200 overflow-x-auto leading-relaxed border border-slate-800">
-              {activeEvidenceModal.snippet}
+          {activeEvidenceModal?.snippet || activeEvidenceModal?.content ? (
+            <pre className="max-h-[60vh] rounded-xl bg-slate-950 p-4 text-slate-200 overflow-auto leading-relaxed border border-slate-800">
+              {activeEvidenceModal.snippet || activeEvidenceModal.content}
             </pre>
           ) : (
             <div className="rounded-xl bg-slate-950 p-4 text-slate-400 border border-slate-800 text-center">

@@ -49,7 +49,6 @@ export default function DiffViewer({ diffText, filePath, title }) {
       <div className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed">
         {lines.map((line, idx) => {
           let lineClass = 'text-slate-300';
-          let prefix = ' ';
 
           if (line.startsWith('+++') || line.startsWith('---')) {
             lineClass = 'text-indigo-400 font-semibold bg-indigo-950/20';
@@ -57,10 +56,8 @@ export default function DiffViewer({ diffText, filePath, title }) {
             lineClass = 'text-sky-400 font-semibold bg-sky-950/30';
           } else if (line.startsWith('+')) {
             lineClass = 'text-emerald-300 bg-emerald-950/30 -mx-3 px-3';
-            prefix = '+';
           } else if (line.startsWith('-')) {
             lineClass = 'text-rose-300 bg-rose-950/30 -mx-3 px-3';
-            prefix = '-';
           }
 
           return (
