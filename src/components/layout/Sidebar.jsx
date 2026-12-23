@@ -88,7 +88,7 @@ export default function Sidebar() {
           </span>
           <span className="font-mono text-[10px] text-emerald-400">ONLINE</span>
         </div>
-        <p className="text-[10px] text-slate-500 font-mono truncate">localhost:8000/api/v1</p>
+  
       </div>
     </aside>
   );
